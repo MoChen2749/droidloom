@@ -1,7 +1,9 @@
 //! Android names the device after its host.
 //!
 //! The model comes from the device tree, as the host's own About page shows
-//! it. The maker is the model's first word when the device tree's first
+//! it; `ANDROID_MODEL=` in machine-info(5) overrides the Android product
+//! model when the device tree carries a marketing name instead of the
+//! product model code. The maker is the model's first word when the device tree's first
 //! compatible names the same vendor, as in `oneplus,iceland` for "OnePlus Pad
 //! 4"; Android reports it as manufacturer and brand. The device name is the host's pretty hostname, else its hostname;
 //! Android's system server copies it into `Settings.Global.DEVICE_NAME`.
@@ -49,6 +51,7 @@ const DEVICE_PROPERTIES: [&str; 3] = [
 const NAME_PROPERTIES: [&str; 2] = ["ro.product.name", "ro.product.product.name"];
 pub(crate) const DEVICE_NAME_PROPERTY: &str = "ro.droidloom.device_name";
 const CHASSIS_PROPERTY: &str = "ro.droidloom.chassis";
+const CHARACTERISTICS_PROPERTY: &str = "ro.build.characteristics";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Identity {
@@ -80,8 +83,12 @@ pub(crate) fn host() -> Identity {
         .and_then(device_code)
         .unwrap_or_else(|| DEFAULT_DEVICE.to_owned());
     let product = product_name(&device);
-    let model = tree_model.unwrap_or_else(|| DEFAULT_MODEL.to_owned());
     let info = read(MACHINE_INFO);
+    let model = info
+        .as_deref()
+        .and_then(|info| machine_info(info, "ANDROID_MODEL"))
+        .or(tree_model)
+        .unwrap_or_else(|| DEFAULT_MODEL.to_owned());
     let name = info
         .as_deref()
         .and_then(|info| machine_info(info, "PRETTY_HOSTNAME"))
@@ -158,6 +165,7 @@ pub(crate) fn partition_property<'a>(key: &str, identity: &'a Identity) -> Optio
 /// product properties, which Android loads last.
 pub(crate) fn product_properties(original: &str, identity: &Identity) -> String {
     let mut output = String::with_capacity(original.len() + 256);
+    let tablet = identity.chassis.as_deref() == Some("tablet");
     for line in original.lines() {
         if line.split_once('=').is_some_and(|(key, _)| {
             let key = key.trim();
@@ -167,6 +175,7 @@ pub(crate) fn product_properties(original: &str, identity: &Identity) -> String 
                 || NAME_PROPERTIES.contains(&key)
                 || key == DEVICE_NAME_PROPERTY
                 || key == CHASSIS_PROPERTY
+                || tablet && key == CHARACTERISTICS_PROPERTY
         }) {
             continue;
         }
@@ -191,6 +200,9 @@ pub(crate) fn product_properties(original: &str, identity: &Identity) -> String 
     }
     if let Some(chassis) = &identity.chassis {
         output.push_str(&format!("{CHASSIS_PROPERTY}={chassis}\n"));
+    }
+    if tablet {
+        output.push_str(&format!("{CHARACTERISTICS_PROPERTY}=tablet\n"));
     }
     output
 }
@@ -302,6 +314,27 @@ mod tests {
         assert!(result.contains("ro.product.product.brand=Droidloom\n"));
         assert!(result.contains("ro.product.product.device=droidloom\n"));
         assert!(result.contains("ro.product.product.name=droidloom\n"));
+    }
+
+    #[test]
+    fn tablet_chassis_sets_android_characteristics() {
+        let identity = Identity {
+            model: "Xiaomi Pad 6".into(),
+            maker: Some("Xiaomi".into()),
+            device: "pipa".into(),
+            product: "droidloom_pipa".into(),
+            name: Some("Xiaomi Pad 6".into()),
+            chassis: Some("tablet".into()),
+        };
+        let input = "ro.build.characteristics=default\nro.build.type=user\n";
+        let result = product_properties(input, &identity);
+        assert!(!result.contains("ro.build.characteristics=default"));
+        assert!(result.contains("ro.build.characteristics=tablet\n"));
+        assert_eq!(product_properties(&result, &identity), result);
+        let handset = Identity { chassis: Some("handset".into()), ..identity };
+        let result = product_properties(input, &handset);
+        assert!(result.contains("ro.build.characteristics=default\n"));
+        assert!(!result.contains("ro.build.characteristics=tablet"));
     }
 
     #[test]
